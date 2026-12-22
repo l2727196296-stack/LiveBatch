@@ -1,21 +1,45 @@
 import AVFoundation
+import CoreLocation
 import ImageIO
 import Photos
 import UIKit
 import UniformTypeIdentifiers
 
-/// 把视频（可选静帧）写成系统相册里的 Live Photo。基于 LimitPoint/LivePhoto 思路，API 已按新系统改过。
+/// 把视频（MP4 / MOV 均可）写成系统相册里的 Live Photo，并尽量写入机型 / 时间 / 定位等元数据。
 enum LivePhotoMaker {
     struct Resources {
         let imageURL: URL
         let videoURL: URL
+        let captureDate: Date
+        let location: CLLocation?
     }
+
+    /// 生成「看起来像本机实况」的元数据。镜头/ISO 等为合理占位（原视频没有真实相机 EXIF 时无法还原）。
+    struct MetaProfile {
+        var deviceModel: String = "iPhone 17 Pro"
+        var software: String = "18.2"
+        var lensModel: String = "iPhone 17 Pro back camera 24mm f/1.78"
+        var focalLengthMM: Double = 24
+        var fNumber: Double = 1.78
+        var iso: Int = 200
+        var exposureTime: Double = 1.0 / 50.0
+        /// 默认咸阳附近（可按需要改）
+        var latitude: Double? = 34.3296
+        var longitude: Double? = 108.7090
+        var captureDate: Date = Date()
+        /// 静帧优先 HEIC（相册里显示 HEIF）；失败则回退 JPEG
+        var preferHEIC: Bool = true
+    }
+
+    private static var activeMeta = MetaProfile()
 
     static func saveVideoAsLivePhoto(
         videoURL: URL,
+        meta: MetaProfile = MetaProfile(),
         progress: @escaping (Double) -> Void,
         completion: @escaping (Result<Void, Error>) -> Void
     ) {
+        activeMeta = meta
         requestPhotoAccess { granted in
             guard granted else {
                 completion(.failure(MakerError.noPhotoAccess))
@@ -50,7 +74,6 @@ enum LivePhotoMaker {
         }
     }
 
-    /// 读取相册视频（含 PHAsset 导出）需要读权限；写入 LIVE 仍走下面的 add 权限。
     static func requestLibraryReadAccess() async -> Bool {
         await withCheckedContinuation { cont in
             let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
@@ -68,7 +91,6 @@ enum LivePhotoMaker {
     }
 
     private static func requestPhotoAccess(completion: @escaping (Bool) -> Void) {
-        // Prefer readWrite so album-export + save work with one grant.
         let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
         switch status {
         case .authorized, .limited:
@@ -78,7 +100,6 @@ enum LivePhotoMaker {
                 completion(s == .authorized || s == .limited)
             }
         default:
-            // Fall back to add-only for save path if read was denied earlier.
             let add = PHPhotoLibrary.authorizationStatus(for: .addOnly)
             switch add {
             case .authorized, .limited:
@@ -94,21 +115,42 @@ enum LivePhotoMaker {
     }
 
     private static func pair(from videoURL: URL, progress: @escaping (Double) -> Void) throws -> Resources {
+        let meta = activeMeta
         let id = UUID().uuidString
         let cache = FileManager.default.temporaryDirectory.appendingPathComponent("LiveBatch", isDirectory: true)
         try? FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
-        let keyJPG = try makeKeyJPEG(from: videoURL, to: cache.appendingPathComponent("\(id)-raw.jpg"))
-        let pairedJPG = try stampAssetID(id, ontoImage: keyJPG, saveTo: cache.appendingPathComponent("\(id).jpg"))
+
+        let rawStill = try makeKeyStill(from: videoURL, to: cache.appendingPathComponent("\(id)-raw.jpg"))
+        let stillURL: URL
+        if meta.preferHEIC {
+            let heic = cache.appendingPathComponent("\(id).heic")
+            if let u = try? stampMetadata(id, ontoImage: rawStill, saveTo: heic, asHEIC: true) {
+                stillURL = u
+            } else {
+                stillURL = try stampMetadata(id, ontoImage: rawStill, saveTo: cache.appendingPathComponent("\(id).jpg"), asHEIC: false)
+            }
+        } else {
+            stillURL = try stampMetadata(id, ontoImage: rawStill, saveTo: cache.appendingPathComponent("\(id).jpg"), asHEIC: false)
+        }
+
         let pairedMOV = try stampAssetID(id, ontoVideo: videoURL, saveTo: cache.appendingPathComponent("\(id).mov"), progress: progress)
-        return Resources(imageURL: pairedJPG, videoURL: pairedMOV)
+        let loc: CLLocation?
+        if let lat = meta.latitude, let lon = meta.longitude {
+            loc = CLLocation(latitude: lat, longitude: lon)
+        } else {
+            loc = nil
+        }
+        return Resources(imageURL: stillURL, videoURL: pairedMOV, captureDate: meta.captureDate, location: loc)
     }
 
-    private static func makeKeyJPEG(from videoURL: URL, to dest: URL) throws -> URL {
+    private static func makeKeyStill(from videoURL: URL, to dest: URL) throws -> URL {
         let asset = AVURLAsset(url: videoURL)
         let gen = AVAssetImageGenerator(asset: asset)
         gen.appliesPreferredTrackTransform = true
-        gen.maximumSize = CGSize(width: 1920, height: 1920)
-        let t = CMTimeMultiplyByFloat64(asset.duration, multiplier: 0.5)
+        // 尽量保留源分辨率（上限 4K 级，避免内存爆）
+        gen.maximumSize = CGSize(width: 4032, height: 4032)
+        let duration = asset.duration
+        let t = CMTimeMultiplyByFloat64(duration, multiplier: 0.5)
         let cg = try gen.copyCGImage(at: t, actualTime: nil)
         let ui = UIImage(cgImage: cg)
         guard let data = ui.jpegData(compressionQuality: 0.95) else { throw MakerError.imageFailed }
@@ -116,19 +158,54 @@ enum LivePhotoMaker {
         return dest
     }
 
-    private static func stampAssetID(_ assetID: String, ontoImage imageURL: URL, saveTo dest: URL) throws -> URL {
+    private static func stampMetadata(
+        _ assetID: String,
+        ontoImage imageURL: URL,
+        saveTo dest: URL,
+        asHEIC: Bool
+    ) throws -> URL {
+        let meta = activeMeta
         guard let src = CGImageSourceCreateWithURL(imageURL as CFURL, nil),
-              let cg = CGImageSourceCreateImageAtIndex(src, 0, nil),
-              let destWriter = CGImageDestinationCreateWithURL(dest as CFURL, UTType.jpeg.identifier as CFString, 1, nil)
+              let cg = CGImageSourceCreateImageAtIndex(src, 0, nil)
+        else { throw MakerError.imageFailed }
+
+        let uti = (asHEIC ? UTType.heic.identifier : UTType.jpeg.identifier) as CFString
+        guard let destWriter = CGImageDestinationCreateWithURL(dest as CFURL, uti, 1, nil)
         else { throw MakerError.imageFailed }
 
         var props = (CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any]) ?? [:]
         props[kCGImagePropertyMakerAppleDictionary] = ["17": assetID]
-        // 可选：看起来像 iPhone（系统仍可能改写拍摄设备，但尽量带上）
+
         var tiff = (props[kCGImagePropertyTIFFDictionary] as? [CFString: Any]) ?? [:]
         tiff[kCGImagePropertyTIFFMake] = "Apple"
-        tiff[kCGImagePropertyTIFFModel] = "iPhone 18 Pro Max"
+        tiff[kCGImagePropertyTIFFModel] = meta.deviceModel
+        tiff[kCGImagePropertyTIFFSoftware] = meta.software
         props[kCGImagePropertyTIFFDictionary] = tiff
+
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.dateFormat = "yyyy:MM:dd HH:mm:ss"
+        let dateStr = df.string(from: meta.captureDate)
+
+        var exif = (props[kCGImagePropertyExifDictionary] as? [CFString: Any]) ?? [:]
+        exif[kCGImagePropertyExifDateTimeOriginal] = dateStr
+        exif[kCGImagePropertyExifDateTimeDigitized] = dateStr
+        exif[kCGImagePropertyExifLensModel] = meta.lensModel
+        exif[kCGImagePropertyExifFocalLength] = meta.focalLengthMM
+        exif[kCGImagePropertyExifFNumber] = meta.fNumber
+        exif[kCGImagePropertyExifISOSpeedRatings] = [meta.iso]
+        exif[kCGImagePropertyExifExposureTime] = meta.exposureTime
+        exif[kCGImagePropertyExifBodySerialNumber] = "LiveBatch"
+        props[kCGImagePropertyExifDictionary] = exif
+
+        if let lat = meta.latitude, let lon = meta.longitude {
+            var gps = (props[kCGImagePropertyGPSDictionary] as? [CFString: Any]) ?? [:]
+            gps[kCGImagePropertyGPSLatitude] = abs(lat)
+            gps[kCGImagePropertyGPSLatitudeRef] = lat >= 0 ? "N" : "S"
+            gps[kCGImagePropertyGPSLongitude] = abs(lon)
+            gps[kCGImagePropertyGPSLongitudeRef] = lon >= 0 ? "E" : "W"
+            props[kCGImagePropertyGPSDictionary] = gps
+        }
 
         CGImageDestinationAddImage(destWriter, cg, props as CFDictionary)
         guard CGImageDestinationFinalize(destWriter) else { throw MakerError.imageFailed }
@@ -141,6 +218,7 @@ enum LivePhotoMaker {
         saveTo dest: URL,
         progress: @escaping (Double) -> Void
     ) throws -> URL {
+        let meta = activeMeta
         let asset = AVURLAsset(url: videoURL)
         guard let videoTrack = asset.tracks(withMediaType: .video).first else { throw MakerError.noVideoTrack }
 
@@ -155,8 +233,8 @@ enum LivePhotoMaker {
         reader.add(videoOut)
 
         let size = videoTrack.naturalSize.applying(videoTrack.preferredTransform)
-        let width = abs(size.width)
-        let height = abs(size.height)
+        let width = max(16, abs(size.width))
+        let height = max(16, abs(size.height))
         let videoIn = AVAssetWriterInput(
             mediaType: .video,
             outputSettings: [
@@ -184,12 +262,43 @@ enum LivePhotoMaker {
             audioIn = ai
         }
 
+        var metaItems: [AVMetadataItem] = []
         let idItem = AVMutableMetadataItem()
         idItem.key = "com.apple.quicktime.content.identifier" as NSString
         idItem.keySpace = AVMetadataKeySpace(rawValue: "mdta")
         idItem.value = assetID as NSString
         idItem.dataType = "com.apple.metadata.datatype.UTF-8"
-        writer.metadata = [idItem]
+        metaItems.append(idItem)
+
+        let makeItem = AVMutableMetadataItem()
+        makeItem.keySpace = .common
+        makeItem.key = AVMetadataKey.commonKeyMake as NSString
+        makeItem.value = "Apple" as NSString
+        metaItems.append(makeItem)
+
+        let modelItem = AVMutableMetadataItem()
+        modelItem.keySpace = .common
+        modelItem.key = AVMetadataKey.commonKeyModel as NSString
+        modelItem.value = meta.deviceModel as NSString
+        metaItems.append(modelItem)
+
+        let createdItem = AVMutableMetadataItem()
+        createdItem.keySpace = .common
+        createdItem.key = AVMetadataKey.commonKeyCreationDate as NSString
+        createdItem.value = meta.captureDate as NSDate
+        metaItems.append(createdItem)
+
+        if let lat = meta.latitude, let lon = meta.longitude {
+            let locItem = AVMutableMetadataItem()
+            locItem.keySpace = .common
+            locItem.key = AVMetadataKey.commonKeyLocation as NSString
+            // ISO 6709
+            let locStr = String(format: "%+08.4f%+09.4f/", lat, lon)
+            locItem.value = locStr as NSString
+            metaItems.append(locItem)
+        }
+
+        writer.metadata = metaItems
 
         let stillAdaptor = stillImageAdaptor()
         writer.add(stillAdaptor.assetWriterInput)
@@ -291,6 +400,10 @@ enum LivePhotoMaker {
     private static func save(resources: Resources, completion: @escaping (Result<Void, Error>) -> Void) {
         PHPhotoLibrary.shared().performChanges({
             let req = PHAssetCreationRequest.forAsset()
+            req.creationDate = resources.captureDate
+            if let loc = resources.location {
+                req.location = loc
+            }
             let opt = PHAssetResourceCreationOptions()
             req.addResource(with: .photo, fileURL: resources.imageURL, options: opt)
             req.addResource(with: .pairedVideo, fileURL: resources.videoURL, options: opt)
