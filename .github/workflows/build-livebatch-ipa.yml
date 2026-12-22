@@ -7,7 +7,8 @@ on:
 
 jobs:
   build:
-    runs-on: macos-latest
+    # Intel pool — arm64 (macos-latest) often hits free-tier capacity timeouts
+    runs-on: macos-13
     steps:
       - uses: actions/checkout@v4
 
