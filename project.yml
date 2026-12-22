@@ -2,7 +2,7 @@ name: LiveBatch
 options:
   bundleIdPrefix: com.local.free
   deploymentTarget:
-    iOS: "16.0"
+    iOS: "17.0"
   createIntermediateGroups: true
 settings:
   base:
@@ -23,7 +23,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.local.free.livebatch
         INFOPLIST_FILE: LiveBatch/Info.plist
         GENERATE_INFOPLIST_FILE: false
-        CURRENT_PROJECT_VERSION: 5
+        CURRENT_PROJECT_VERSION: 6
         MARKETING_VERSION: "1.3"
         TARGETED_DEVICE_FAMILY: "1"
         SUPPORTS_XR_DESIGNED_FOR_IPHONE_IPAD: false
