@@ -1,0 +1,43 @@
+workflows:
+  livebatch-ipa:
+    name: LiveBatch unsigned IPA
+    max_build_duration: 30
+    instance_type: mac_mini_m2
+    integrations:
+      app_store_connect: []
+    environment:
+      xcode: latest
+    scripts:
+      - name: Install XcodeGen
+        script: |
+          brew install xcodegen
+      - name: Generate Xcode project
+        script: |
+          xcodegen generate
+      - name: Build unsigned
+        script: |
+          set -euo pipefail
+          xcodebuild \
+            -project LiveBatch.xcodeproj \
+            -scheme LiveBatch \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            ONLY_ACTIVE_ARCH=NO \
+            build
+      - name: Package IPA
+        script: |
+          set -euo pipefail
+          APP=$(find build/Build/Products -name "LiveBatch.app" | head -n 1)
+          echo "APP=$APP"
+          test -n "$APP"
+          rm -rf Payload
+          mkdir -p Payload
+          cp -R "$APP" Payload/
+          zip -r LiveBatch.ipa Payload
+          ls -lh LiveBatch.ipa
+    artifacts:
+      - LiveBatch.ipa
