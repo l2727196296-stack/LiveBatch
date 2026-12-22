@@ -7,9 +7,14 @@ on:
 
 jobs:
   build:
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: Select Xcode
+        run: |
+          sudo xcode-select -s /Applications/Xcode.app/Contents/Developer || true
+          xcodebuild -version
 
       - name: Install XcodeGen
         run: brew install xcodegen
@@ -29,13 +34,15 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
+            ONLY_ACTIVE_ARCH=NO \
             build
 
       - name: Package IPA
         run: |
           set -euo pipefail
-          APP=$(find build/Build/Products/Release-iphoneos -name "LiveBatch.app" | head -n 1)
+          APP=$(find build/Build/Products -name "LiveBatch.app" | head -n 1)
           echo "APP=$APP"
+          test -n "$APP"
           rm -rf Payload
           mkdir -p Payload
           cp -R "$APP" Payload/
