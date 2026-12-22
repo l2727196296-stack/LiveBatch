@@ -1,0 +1,14 @@
+﻿LiveBatch 零费用安装 — 你选的方案 3
+================================
+
+【现在卡在哪】
+需要你登录一次免费 GitHub，我才能用免费云 Mac 编出 IPA。
+
+1) 看 Cursor/终端里 gh auth login 给出的网址和一串码
+2) 浏览器打开并输入码，授权 GitHub CLI
+3) 回我一句「登录好了」
+
+同时：Sideloadly 安装包若已下好在 D:\LiveBatch\SideloadlySetup.exe
+双击安装（免费）。装好先放着。
+
+登录 GitHub 后我会：创建公开仓库 → 自动编译 IPA → 告诉你用 Sideloadly 装到手机。
