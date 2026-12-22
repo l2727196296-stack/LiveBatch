@@ -1,0 +1,50 @@
+零费用把「扫码下的视频」变成手机相册 LIVE —— 一次说清
+======================================================
+
+你说了：一分钱不花、没有 Mac、没有开发者账号。
+在苹果规则下，唯一能长期自己掌控、又免费的办法是：
+
+  【自己的 App】+【GitHub 免费云编译】+【Sideloadly 免费签到手机】
+
+代价只有一个（苹果免费政策）：大约每 7 天用电脑 Sideloadly 点一下重新安装续期。
+不续就打不开 App，续一下又好。不需要付 99 刀。
+
+
+—— 一次性准备（免费）——
+
+1) 注册免费 GitHub：https://github.com/signup
+
+2) 把本项目推到 GitHub（不会的话让我继续帮你推；需要你登录 GitHub）
+
+3) 打开仓库 → Actions → 「Build LiveBatch IPA」→ Run workflow
+   等几分钟 → Artifacts 里下载 LiveBatch-ipa.zip → 解压得到 LiveBatch.ipa
+
+4) 电脑安装免费 Sideloadly：https://sideloadly.io/
+   （下载 Windows 版，安装）
+
+5) iPhone 数据线连电脑，打开 Sideloadly：
+   - IPA：选 LiveBatch.ipa
+   - Apple：填你的免费 Apple ID（英国区那个就行）
+   - Start
+   - 手机：设置 → 通用 → VPN与设备管理 → 信任
+
+6) 打开 LiveBatch，允许照片权限
+
+
+—— 每天怎么用 ——
+
+电脑：Live 图转换 → 批量转 → 扫码
+手机：下 MOV → 打开 LiveBatch → 从文件选 MOV → 批量保存到相册
+去「照片」里看 LIVE
+
+
+—— 不要用 ——
+
+× 花钱扩 iCloud
+× 花钱买 intoLive 会员
+× 花钱买开发者账号（除非你以后自愿）
+× 指望网页上传箭头（你云空间满了会灰）
+
+
+源码在：tools/ios_live_importer/
+详细：README_免费安装.txt
