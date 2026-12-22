@@ -50,17 +50,46 @@ enum LivePhotoMaker {
         }
     }
 
+    /// 读取相册视频（含 PHAsset 导出）需要读权限；写入 LIVE 仍走下面的 add 权限。
+    static func requestLibraryReadAccess() async -> Bool {
+        await withCheckedContinuation { cont in
+            let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+            switch status {
+            case .authorized, .limited:
+                cont.resume(returning: true)
+            case .notDetermined:
+                PHPhotoLibrary.requestAuthorization(for: .readWrite) { s in
+                    cont.resume(returning: s == .authorized || s == .limited)
+                }
+            default:
+                cont.resume(returning: false)
+            }
+        }
+    }
+
     private static func requestPhotoAccess(completion: @escaping (Bool) -> Void) {
-        let status = PHPhotoLibrary.authorizationStatus(for: .addOnly)
+        // Prefer readWrite so album-export + save work with one grant.
+        let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
         switch status {
         case .authorized, .limited:
             completion(true)
         case .notDetermined:
-            PHPhotoLibrary.requestAuthorization(for: .addOnly) { s in
+            PHPhotoLibrary.requestAuthorization(for: .readWrite) { s in
                 completion(s == .authorized || s == .limited)
             }
         default:
-            completion(false)
+            // Fall back to add-only for save path if read was denied earlier.
+            let add = PHPhotoLibrary.authorizationStatus(for: .addOnly)
+            switch add {
+            case .authorized, .limited:
+                completion(true)
+            case .notDetermined:
+                PHPhotoLibrary.requestAuthorization(for: .addOnly) { s in
+                    completion(s == .authorized || s == .limited)
+                }
+            default:
+                completion(false)
+            }
         }
     }
 
