@@ -1,4 +1,6 @@
 import AVFoundation
+import CoreLocation
+import MapKit
 import Photos
 import PhotosUI
 import SwiftUI
@@ -7,23 +9,35 @@ import UniformTypeIdentifiers
 struct ContentView: View {
     @State private var items: [PhotosPickerItem] = []
     @State private var fileURLs: [URL] = []
-    @State private var log: [String] = ["选视频或从「文件」导入 MOV，一键批量存成 LIVE。"]
+    @State private var log: [String] = [
+        "两条线都能用：",
+        "① 相册里的视频（MP4/实况源片等）直接转 LIVE",
+        "② 电脑预处理后的 MOV，从「文件」导入再转 LIVE",
+    ]
     @State private var busy = false
     @State private var progress: Double = 0
     @State private var showImporter = false
+    @State private var showMapPicker = false
+
+    /// 机型 + 定位都必有；定位可自选（默认西安，可改）
+    @State private var selectedDevice = DeviceProfile.presets[0]
+    @State private var selectedCoord = CLLocationCoordinate2D(latitude: 34.3416, longitude: 108.9398)
+    @State private var selectedPlaceName: String = "西安"
 
     var body: some View {
         NavigationStack {
             VStack(alignment: .leading, spacing: 16) {
                 Text("免费自用 · 批量视频 → 相册 LIVE")
                     .font(.title2.bold())
-                Text("相册视频（含 iCloud）与「文件」里的 MOV 都可批量转换。")
+                Text("相册 MP4 与文件 MOV 两条线都能用；视频尽量无损直通，机型+定位必写。")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
 
+                metaRow
+
                 HStack {
                     PhotosPicker(selection: $items, maxSelectionCount: 30, matching: .videos) {
-                        Label("从相册选视频", systemImage: "photo.on.rectangle")
+                        Label("相册视频", systemImage: "photo.on.rectangle")
                     }
                     .buttonStyle(.borderedProminent)
                     .disabled(busy)
@@ -31,7 +45,7 @@ struct ContentView: View {
                     Button {
                         showImporter = true
                     } label: {
-                        Label("从文件选 MOV", systemImage: "folder")
+                        Label("文件 MOV/MP4", systemImage: "folder")
                     }
                     .buttonStyle(.bordered)
                     .disabled(busy)
@@ -83,7 +97,7 @@ struct ContentView: View {
                     }
                     fileURLs = urls
                     items = []
-                    append("已从文件选入 \(urls.count) 个")
+                    append("已从文件选入 \(urls.count) 个（电脑预处理 MOV / 本机 MP4 都行）")
                 case .failure(let e):
                     append("选文件失败：\(e.localizedDescription)")
                 }
@@ -92,11 +106,58 @@ struct ContentView: View {
                 fileURLs = []
                 append("已从相册选入 \(newItems.count) 个（点下方开始处理）")
             }
+            .sheet(isPresented: $showMapPicker) {
+                LocationPickerSheet(
+                    coordinate: $selectedCoord,
+                    placeName: $selectedPlaceName
+                )
+            }
         }
+    }
+
+    private var metaRow: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("机型 + 定位（必写，可自选）")
+                .font(.subheadline.weight(.semibold))
+
+            Picker("机型", selection: $selectedDevice) {
+                ForEach(DeviceProfile.presets) { d in
+                    Text(d.model).tag(d)
+                }
+            }
+            .pickerStyle(.menu)
+            .disabled(busy)
+
+            HStack {
+                Image(systemName: "mappin.and.ellipse")
+                Text(selectedPlaceName)
+                    .lineLimit(2)
+                Spacer()
+                Button("选位置") { showMapPicker = true }
+                    .buttonStyle(.bordered)
+                    .disabled(busy)
+            }
+            .font(.footnote)
+        }
+        .padding(10)
+        .background(Color(.secondarySystemBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 12))
     }
 
     private func append(_ s: String) {
         log.append(s)
+    }
+
+    private func currentMeta() -> LivePhotoMaker.MetaProfile {
+        var meta = LivePhotoMaker.MetaProfile()
+        meta.deviceModel = selectedDevice.model
+        meta.lensModel = selectedDevice.lensModel
+        meta.focalLengthMM = selectedDevice.focalLengthMM
+        meta.fNumber = selectedDevice.fNumber
+        meta.captureDate = Date()
+        meta.latitude = selectedCoord.latitude
+        meta.longitude = selectedCoord.longitude
+        return meta
     }
 
     @MainActor
@@ -104,6 +165,11 @@ struct ContentView: View {
         busy = true
         progress = 0
         defer { busy = false }
+
+        let meta = currentMeta()
+        append("机型：\(meta.deviceModel)")
+        append("定位：\(selectedPlaceName)（\(String(format: "%.4f", meta.latitude)), \(String(format: "%.4f", meta.longitude))）")
+        append("画质：优先无损直通（不重编码）")
 
         var urls = fileURLs
         if urls.isEmpty {
@@ -126,6 +192,7 @@ struct ContentView: View {
             let result = await withCheckedContinuation { cont in
                 LivePhotoMaker.saveVideoAsLivePhoto(
                     videoURL: url,
+                    meta: meta,
                     progress: { p in
                         Task { @MainActor in
                             progress = (Double(i) + p) / Double(urls.count)
@@ -170,6 +237,213 @@ struct ContentView: View {
     }
 }
 
+// MARK: - 机型预设
+
+struct DeviceProfile: Identifiable, Hashable {
+    let id: String
+    let model: String
+    let lensModel: String
+    let focalLengthMM: Double
+    let fNumber: Double
+
+    static let presets: [DeviceProfile] = [
+        .init(id: "17p", model: "iPhone 17 Pro", lensModel: "iPhone 17 Pro back camera 24mm f/1.78", focalLengthMM: 24, fNumber: 1.78),
+        .init(id: "17pm", model: "iPhone 17 Pro Max", lensModel: "iPhone 17 Pro Max back camera 24mm f/1.78", focalLengthMM: 24, fNumber: 1.78),
+        .init(id: "16p", model: "iPhone 16 Pro", lensModel: "iPhone 16 Pro back camera 24mm f/1.78", focalLengthMM: 24, fNumber: 1.78),
+        .init(id: "16pm", model: "iPhone 16 Pro Max", lensModel: "iPhone 16 Pro Max back camera 24mm f/1.78", focalLengthMM: 24, fNumber: 1.78),
+        .init(id: "15pm", model: "iPhone 15 Pro Max", lensModel: "iPhone 15 Pro Max back camera 24mm f/1.78", focalLengthMM: 24, fNumber: 1.78),
+        .init(id: "14pm", model: "iPhone 14 Pro Max", lensModel: "iPhone 14 Pro Max back camera 24mm f/1.78", focalLengthMM: 24, fNumber: 1.78),
+    ]
+}
+
+// MARK: - 地图自选定位（必选）
+
+struct LocationPickerSheet: View {
+    @Binding var coordinate: CLLocationCoordinate2D
+    @Binding var placeName: String
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var draft: CLLocationCoordinate2D
+    @State private var camera: MapCameraPosition
+    @StateObject private var locator = CurrentLocationHelper()
+    @State private var resolving = false
+
+    private let presets: [(String, Double, Double)] = [
+        ("北京", 39.9042, 116.4074),
+        ("上海", 31.2304, 121.4737),
+        ("广州", 23.1291, 113.2644),
+        ("深圳", 22.5431, 114.0579),
+        ("杭州", 30.2741, 120.1551),
+        ("成都", 30.5728, 104.0668),
+        ("西安", 34.3416, 108.9398),
+        ("咸阳", 34.3296, 108.7090),
+    ]
+
+    init(coordinate: Binding<CLLocationCoordinate2D>, placeName: Binding<String>) {
+        _coordinate = coordinate
+        _placeName = placeName
+        let c = coordinate.wrappedValue
+        _draft = State(initialValue: c)
+        _camera = State(initialValue: .region(
+            MKCoordinateRegion(
+                center: c,
+                span: MKCoordinateSpan(latitudeDelta: 0.05, longitudeDelta: 0.05)
+            )
+        ))
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        Button("当前位置") {
+                            useCurrentLocation()
+                        }
+                        .buttonStyle(.bordered)
+
+                        ForEach(presets, id: \.0) { p in
+                            Button(p.0) {
+                                let c = CLLocationCoordinate2D(latitude: p.1, longitude: p.2)
+                                draft = c
+                                camera = .region(
+                                    MKCoordinateRegion(
+                                        center: c,
+                                        span: MKCoordinateSpan(latitudeDelta: 0.05, longitudeDelta: 0.05)
+                                    )
+                                )
+                                Task { await confirm(c, fallbackName: p.0) }
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                    }
+                    .padding(.horizontal)
+                    .padding(.vertical, 10)
+                }
+
+                Text("点地图选任意位置，或用上方城市快捷项（定位必写）")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal)
+
+                MapReader { proxy in
+                    Map(position: $camera) {
+                        Marker("选中位置", coordinate: draft)
+                    }
+                    .mapStyle(.standard)
+                    .onTapGesture { screenPoint in
+                        if let c = proxy.convert(screenPoint, from: .local) {
+                            draft = c
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                Button {
+                    Task { await confirm(draft, fallbackName: "自定义位置") }
+                } label: {
+                    if resolving {
+                        ProgressView()
+                            .frame(maxWidth: .infinity)
+                    } else {
+                        Text("确认使用此位置")
+                            .frame(maxWidth: .infinity)
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .padding()
+                .disabled(resolving)
+            }
+            .navigationTitle("选择定位")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+            }
+            .onChange(of: locator.coordinate?.latitude) { _, _ in
+                guard let loc = locator.coordinate else { return }
+                draft = loc
+                camera = .region(
+                    MKCoordinateRegion(
+                        center: loc,
+                        span: MKCoordinateSpan(latitudeDelta: 0.03, longitudeDelta: 0.03)
+                    )
+                )
+            }
+        }
+    }
+
+    private func useCurrentLocation() {
+        locator.request()
+        if let loc = locator.coordinate {
+            draft = loc
+            camera = .region(
+                MKCoordinateRegion(
+                    center: loc,
+                    span: MKCoordinateSpan(latitudeDelta: 0.03, longitudeDelta: 0.03)
+                )
+            )
+            Task { await confirm(loc, fallbackName: "当前位置") }
+        }
+    }
+
+    @MainActor
+    private func confirm(_ c: CLLocationCoordinate2D, fallbackName: String) async {
+        resolving = true
+        defer { resolving = false }
+        coordinate = c
+        placeName = await reverseName(c) ?? fallbackName
+        dismiss()
+    }
+
+    private func reverseName(_ c: CLLocationCoordinate2D) async -> String? {
+        let geocoder = CLGeocoder()
+        let loc = CLLocation(latitude: c.latitude, longitude: c.longitude)
+        guard let marks = try? await geocoder.reverseGeocodeLocation(loc),
+              let m = marks.first
+        else { return nil }
+        let parts = [m.administrativeArea, m.locality, m.subLocality, m.name]
+            .compactMap { $0 }
+            .filter { !$0.isEmpty }
+        // 去重相邻重复
+        var uniq: [String] = []
+        for p in parts where uniq.last != p {
+            uniq.append(p)
+        }
+        return uniq.isEmpty ? nil : uniq.joined(separator: " ")
+    }
+}
+
+// MARK: - 定位助手
+
+final class CurrentLocationHelper: NSObject, ObservableObject, CLLocationManagerDelegate {
+    @Published var coordinate: CLLocationCoordinate2D?
+    private let manager = CLLocationManager()
+
+    override init() {
+        super.init()
+        manager.delegate = self
+        manager.desiredAccuracy = kCLLocationAccuracyHundredMeters
+    }
+
+    func request() {
+        manager.requestWhenInUseAuthorization()
+        manager.requestLocation()
+    }
+
+    func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
+        coordinate = locations.last?.coordinate
+    }
+
+    func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
+        // ignore; user can tap map instead
+    }
+}
+
+// MARK: - 相册导出
+
 /// 从 PhotosPicker / PHAsset 可靠导出本地可读写视频文件（支持 iCloud）。
 enum AlbumVideoExporter {
     enum ExportError: LocalizedError {
@@ -187,11 +461,9 @@ enum AlbumVideoExporter {
     }
 
     static func url(from item: PhotosPickerItem) async throws -> URL? {
-        // 1) Preferred: PHAsset export (works for library / iCloud videos)
         if let id = item.itemIdentifier {
             return try await exportPHAsset(localIdentifier: id)
         }
-        // 2) Fallback: Transferable file copy (multiple UTTypes)
         if let file = try await item.loadTransferable(type: PickedVideoFile.self) {
             return file.url
         }
@@ -217,7 +489,6 @@ enum AlbumVideoExporter {
                     cont.resume(throwing: err)
                     return
                 }
-                // Passthrough may be nil for some assets — fall back to highest quality
                 if let session {
                     export(session: session, preferredExt: "mov", continuation: cont)
                     return
