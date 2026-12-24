@@ -1,3 +1,4 @@
+import AVFoundation
 import Photos
 import PhotosUI
 import SwiftUI
@@ -17,7 +18,7 @@ struct ContentView: View {
             VStack(alignment: .leading, spacing: 16) {
                 Text("批量视频 → 相册 LIVE")
                     .font(.title2.bold())
-                Text("相册里的 MP4、文件 App 里的视频都能转。转换在本机完成。")
+                Text("相册 / 文件均可。系统 Live 必须是「静帧 + 配对 MOV」，所以会重封装，不是原文件拷贝。")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
 
@@ -131,7 +132,7 @@ struct ContentView: View {
 
         var urls = fileURLs
         if urls.isEmpty {
-            append("正在导出相册里的视频…")
+            append("正在从相册导出原片（PhotoKit，可下 iCloud）…")
             let exported = await exportPickerItems(items)
             urls = exported.urls
             for note in exported.notes {
@@ -173,18 +174,124 @@ struct ContentView: View {
         var out: [URL] = []
         var notes: [String] = []
         for (idx, item) in items.enumerated() {
-            // PhotosPickerItem 没有 loadFileRepresentation；靠 Transferable / Data 兜底
+            // 根因：相册资产用 Transferable/FileRepresentation 经常拿不到可读文件；
+            // Files 的 MOV 有真实 URL 所以一直能过。必须走 PhotoKit 导出。
+            if let url = await exportViaPhotoKit(item) {
+                out.append(url)
+                continue
+            }
             if let movie = try? await item.loadTransferable(type: VideoFile.self) {
                 out.append(movie.url)
+                notes.append("  · 第 \(idx + 1) 个：PhotoKit 未命中，已用 Transferable 文件兜底")
                 continue
             }
             if let raw = try? await item.loadTransferable(type: VideoDataFile.self) {
                 out.append(raw.url)
+                notes.append("  · 第 \(idx + 1) 个：PhotoKit 未命中，已用 Data 兜底")
                 continue
             }
-            notes.append("  · 第 \(idx + 1) 个导出失败（可能是 iCloud 未下载完，先打开该视频加载）")
+            notes.append("  · 第 \(idx + 1) 个导出失败（无 localId / iCloud 未下完 / 权限不足）")
         }
         return (out, notes)
+    }
+
+    /// 用 PHAsset + 资源写出 / AVAsset，拿到可被 AVAssetReader 打开的本地文件。
+    private func exportViaPhotoKit(_ item: PhotosPickerItem) async -> URL? {
+        guard let localId = item.itemIdentifier else { return nil }
+        let fetched = PHAsset.fetchAssets(withLocalIdentifiers: [localId], options: nil)
+        guard let asset = fetched.firstObject, asset.mediaType == .video else { return nil }
+
+        if let url = await writeOriginalVideoResource(asset) {
+            return url
+        }
+        return await requestAVAssetFile(asset)
+    }
+
+    private func writeOriginalVideoResource(_ asset: PHAsset) async -> URL? {
+        let resources = PHAssetResource.assetResources(for: asset)
+        let preferred =
+            resources.first(where: { $0.type == .fullSizeVideo })
+            ?? resources.first(where: { $0.type == .video })
+            ?? resources.first(where: { $0.type == .pairedVideo })
+        guard let resource = preferred else { return nil }
+
+        let ext: String = {
+            let name = resource.originalFilename as NSString
+            let e = name.pathExtension.lowercased()
+            if !e.isEmpty { return e }
+            return "mov"
+        }()
+        let dest = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ph-\(UUID().uuidString).\(ext)")
+        try? FileManager.default.removeItem(at: dest)
+
+        do {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                let opts = PHAssetResourceRequestOptions()
+                opts.isNetworkAccessAllowed = true
+                PHAssetResourceManager.default().writeData(for: resource, toFile: dest, options: opts) { error in
+                    if let error {
+                        cont.resume(throwing: error)
+                    } else {
+                        cont.resume()
+                    }
+                }
+            }
+            return dest
+        } catch {
+            try? FileManager.default.removeItem(at: dest)
+            return nil
+        }
+    }
+
+    private func requestAVAssetFile(_ asset: PHAsset) async -> URL? {
+        await withCheckedContinuation { cont in
+            let opts = PHVideoRequestOptions()
+            opts.isNetworkAccessAllowed = true
+            opts.deliveryMode = .highQualityFormat
+            opts.version = .current
+            PHImageManager.default().requestAVAsset(forVideo: asset, options: opts) { avAsset, _, info in
+                if let cancelled = info?[PHImageCancelledKey] as? Bool, cancelled {
+                    cont.resume(returning: nil)
+                    return
+                }
+                if let urlAsset = avAsset as? AVURLAsset {
+                    let src = urlAsset.url
+                    let ext = src.pathExtension.isEmpty ? "mov" : src.pathExtension
+                    let dest = FileManager.default.temporaryDirectory
+                        .appendingPathComponent("ph-av-\(UUID().uuidString).\(ext)")
+                    do {
+                        try? FileManager.default.removeItem(at: dest)
+                        try FileManager.default.copyItem(at: src, to: dest)
+                        cont.resume(returning: dest)
+                    } catch {
+                        cont.resume(returning: src)
+                    }
+                    return
+                }
+                // AVComposition（部分剪辑/慢动作）：导出成临时 MOV
+                guard let exportable = avAsset else {
+                    cont.resume(returning: nil)
+                    return
+                }
+                let dest = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("ph-export-\(UUID().uuidString).mov")
+                try? FileManager.default.removeItem(at: dest)
+                guard let session = AVAssetExportSession(asset: exportable, presetName: AVAssetExportPresetHighestQuality) else {
+                    cont.resume(returning: nil)
+                    return
+                }
+                session.outputURL = dest
+                session.outputFileType = .mov
+                session.exportAsynchronously {
+                    if session.status == .completed {
+                        cont.resume(returning: dest)
+                    } else {
+                        cont.resume(returning: nil)
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -219,7 +326,7 @@ struct VideoFile: Transferable {
     }
 }
 
-/// 部分相册 MP4 只给 Data，不给 FileRepresentation
+/// Transferable 兜底：部分环境只给 Data
 struct VideoDataFile: Transferable {
     let url: URL
 
