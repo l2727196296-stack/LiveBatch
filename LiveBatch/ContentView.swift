@@ -173,51 +173,18 @@ struct ContentView: View {
         var out: [URL] = []
         var notes: [String] = []
         for (idx, item) in items.enumerated() {
+            // PhotosPickerItem 没有 loadFileRepresentation；靠 Transferable / Data 兜底
             if let movie = try? await item.loadTransferable(type: VideoFile.self) {
                 out.append(movie.url)
                 continue
             }
-            if let url = await loadFileURL(from: item) {
-                out.append(url)
+            if let raw = try? await item.loadTransferable(type: VideoDataFile.self) {
+                out.append(raw.url)
                 continue
             }
             notes.append("  · 第 \(idx + 1) 个导出失败（可能是 iCloud 未下载完，先打开该视频加载）")
         }
         return (out, notes)
-    }
-
-    private func loadFileURL(from item: PhotosPickerItem) async -> URL? {
-        let types = [
-            UTType.mpeg4Movie.identifier,
-            UTType.quickTimeMovie.identifier,
-            UTType.movie.identifier,
-            "public.mpeg-4",
-            "com.apple.quicktime-movie",
-            "public.movie",
-        ]
-        for typeId in types {
-            if let url = await withCheckedContinuation({ (cont: CheckedContinuation<URL?, Never>) in
-                item.loadFileRepresentation(forTypeIdentifier: typeId) { url, error in
-                    // 回调里的 url 出作用域会失效，必须当场拷贝
-                    guard let url, error == nil else {
-                        cont.resume(returning: nil)
-                        return
-                    }
-                    let dest = FileManager.default.temporaryDirectory
-                        .appendingPathComponent("pick-\(UUID().uuidString)-\(url.lastPathComponent)")
-                    do {
-                        try? FileManager.default.removeItem(at: dest)
-                        try FileManager.default.copyItem(at: url, to: dest)
-                        cont.resume(returning: dest)
-                    } catch {
-                        cont.resume(returning: nil)
-                    }
-                }
-            }) {
-                return url
-            }
-        }
-        return nil
     }
 }
 
@@ -248,6 +215,30 @@ struct VideoFile: Transferable {
             .appendingPathComponent("pick-\(UUID().uuidString)-\(name)")
         try? FileManager.default.removeItem(at: dest)
         try FileManager.default.copyItem(at: file, to: dest)
+        return Self(url: dest)
+    }
+}
+
+/// 部分相册 MP4 只给 Data，不给 FileRepresentation
+struct VideoDataFile: Transferable {
+    let url: URL
+
+    static var transferRepresentation: some TransferRepresentation {
+        DataRepresentation(importedContentType: .mpeg4Movie) { data in
+            try Self.write(data, ext: "mp4")
+        }
+        DataRepresentation(importedContentType: .quickTimeMovie) { data in
+            try Self.write(data, ext: "mov")
+        }
+        DataRepresentation(importedContentType: .movie) { data in
+            try Self.write(data, ext: "mp4")
+        }
+    }
+
+    private static func write(_ data: Data, ext: String) throws -> VideoDataFile {
+        let dest = FileManager.default.temporaryDirectory
+            .appendingPathComponent("pick-\(UUID().uuidString).\(ext)")
+        try data.write(to: dest, options: .atomic)
         return Self(url: dest)
     }
 }
