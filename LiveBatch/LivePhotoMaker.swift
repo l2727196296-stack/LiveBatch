@@ -1,71 +1,32 @@
 import AVFoundation
-import CoreLocation
 import ImageIO
 import Photos
 import UIKit
 import UniformTypeIdentifiers
 
-/// 把视频（MP4 / MOV 均可）写成系统相册里的 Live Photo，并尽量写入机型 / 时间 / 定位等元数据。
+/// 把视频写成系统相册 Live Photo（本机完成，支持相册 MP4 / MOV 等）。
 enum LivePhotoMaker {
     struct Resources {
         let imageURL: URL
         let videoURL: URL
-        let captureDate: Date
-        let location: CLLocation
     }
-
-    /// 机型 + 定位必填（定位坐标由用户自选，不写死某一城）。
-    /// 镜头/ISO 等为合理占位（源视频通常没有真相机 EXIF）。
-    struct MetaProfile {
-        var deviceModel: String = "iPhone 17 Pro"
-        var software: String = "18.2"
-        var lensModel: String = "iPhone 17 Pro back camera 24mm f/1.78"
-        var focalLengthMM: Double = 24
-        var fNumber: Double = 1.78
-        var iso: Int = 200
-        var exposureTime: Double = 1.0 / 50.0
-        /// 必填：调用方必须设好
-        var latitude: Double = 34.3416
-        var longitude: Double = 108.9398
-        var captureDate: Date = Date()
-        /// 静帧优先 HEIC（相册里显示 HEIF）；失败则回退高质量 JPEG
-        var preferHEIC: Bool = true
-    }
-
-    enum MakerError: LocalizedError {
-        case noPhotoAccess
-        case noVideoTrack
-        case imageFailed
-        case missingLocation
-        case writeFailed(String)
-
-        var errorDescription: String? {
-            switch self {
-            case .noPhotoAccess: return "请允许访问照片图库"
-            case .noVideoTrack: return "视频里没有画面轨道"
-            case .imageFailed: return "无法生成静帧"
-            case .missingLocation: return "必须选择定位（机型+定位都要有）"
-            case .writeFailed(let s): return s
-            }
-        }
-    }
-
-    private static var activeMeta = MetaProfile()
 
     static func saveVideoAsLivePhoto(
         videoURL: URL,
-        meta: MetaProfile = MetaProfile(),
         progress: @escaping (Double) -> Void,
         completion: @escaping (Result<Void, Error>) -> Void
     ) {
-        activeMeta = meta
-        requestPhotoAccess { granted in
+        Task {
+            let granted = await ensurePhotoAccess()
             guard granted else {
-                completion(.failure(MakerError.noPhotoAccess))
+                DispatchQueue.main.async {
+                    completion(.failure(MakerError.noPhotoAccess))
+                }
                 return
             }
             DispatchQueue.global(qos: .userInitiated).async {
                 do {
+                    try prepareAssetReadable(videoURL)
                     let resources = try pair(from: videoURL, progress: progress)
                     save(resources: resources) { result in
                         DispatchQueue.main.async { completion(result) }
@@ -77,247 +38,219 @@ enum LivePhotoMaker {
         }
     }
 
-    static func requestLibraryReadAccess() async -> Bool {
-        await withCheckedContinuation { cont in
-            let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
-            switch status {
-            case .authorized, .limited:
-                cont.resume(returning: true)
-            case .notDetermined:
-                PHPhotoLibrary.requestAuthorization(for: .readWrite) { s in
-                    cont.resume(returning: s == .authorized || s == .limited)
-                }
-            default:
-                cont.resume(returning: false)
+    /// 读写权限：相册选视频要读，写入 LIVE 要写。
+    static func ensurePhotoAccess() async -> Bool {
+        let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        switch status {
+        case .authorized, .limited:
+            return true
+        case .notDetermined:
+            let s = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
+            return s == .authorized || s == .limited
+        default:
+            return false
+        }
+    }
+
+    enum MakerError: LocalizedError {
+        case noPhotoAccess
+        case noVideoTrack
+        case imageFailed
+        case unreadable
+        case writeFailed(String)
+
+        var errorDescription: String? {
+            switch self {
+            case .noPhotoAccess: return "请允许访问照片图库（设置 → LiveBatch → 照片）"
+            case .noVideoTrack: return "视频里没有画面轨道（或格式系统读不了）"
+            case .imageFailed: return "无法生成静帧"
+            case .unreadable: return "视频还没就绪（iCloud 未下完或文件损坏）"
+            case .writeFailed(let s): return s
             }
         }
     }
 
-    private static func requestPhotoAccess(completion: @escaping (Bool) -> Void) {
-        let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
-        switch status {
-        case .authorized, .limited:
-            completion(true)
-        case .notDetermined:
-            PHPhotoLibrary.requestAuthorization(for: .readWrite) { s in
-                completion(s == .authorized || s == .limited)
-            }
-        default:
-            let add = PHPhotoLibrary.authorizationStatus(for: .addOnly)
-            switch add {
-            case .authorized, .limited:
-                completion(true)
-            case .notDetermined:
-                PHPhotoLibrary.requestAuthorization(for: .addOnly) { s in
-                    completion(s == .authorized || s == .limited)
+    /// 等 AVAsset 把 duration / tracks 加载完，避免相册 MP4 刚拷出来时读到空轨。
+    private static func prepareAssetReadable(_ url: URL) throws {
+        let asset = AVURLAsset(url: url)
+        let keys = ["playable", "tracks", "duration"]
+        let sem = DispatchSemaphore(value: 0)
+        var loadError: Error?
+        asset.loadValuesAsynchronously(forKeys: keys) {
+            for k in keys {
+                var err: NSError?
+                if asset.statusOfValue(forKey: k, error: &err) == .failed {
+                    loadError = err
                 }
-            default:
-                completion(false)
             }
+            sem.signal()
+        }
+        _ = sem.wait(timeout: .now() + 60)
+        if let loadError { throw loadError }
+        if CMTimeCompare(asset.duration, .zero) <= 0 {
+            throw MakerError.unreadable
+        }
+        if asset.tracks(withMediaType: .video).isEmpty {
+            throw MakerError.noVideoTrack
         }
     }
 
     private static func pair(from videoURL: URL, progress: @escaping (Double) -> Void) throws -> Resources {
-        let meta = activeMeta
         let id = UUID().uuidString
         let cache = FileManager.default.temporaryDirectory.appendingPathComponent("LiveBatch", isDirectory: true)
         try? FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
-
-        let rawStill = try makeKeyStill(from: videoURL, to: cache.appendingPathComponent("\(id)-raw.jpg"))
-        let stillURL: URL
-        if meta.preferHEIC {
-            let heic = cache.appendingPathComponent("\(id).heic")
-            if let u = try? stampMetadata(id, ontoImage: rawStill, saveTo: heic, asHEIC: true) {
-                stillURL = u
-            } else {
-                stillURL = try stampMetadata(id, ontoImage: rawStill, saveTo: cache.appendingPathComponent("\(id).jpg"), asHEIC: false)
-            }
-        } else {
-            stillURL = try stampMetadata(id, ontoImage: rawStill, saveTo: cache.appendingPathComponent("\(id).jpg"), asHEIC: false)
-        }
-
-        let pairedMOV = try stampAssetID(id, ontoVideo: videoURL, saveTo: cache.appendingPathComponent("\(id).mov"), progress: progress)
-        let loc = CLLocation(latitude: meta.latitude, longitude: meta.longitude)
-        return Resources(imageURL: stillURL, videoURL: pairedMOV, captureDate: meta.captureDate, location: loc)
+        let keyJPG = try makeKeyJPEG(from: videoURL, to: cache.appendingPathComponent("\(id)-raw.jpg"))
+        let pairedJPG = try stampAssetID(id, ontoImage: keyJPG, saveTo: cache.appendingPathComponent("\(id).jpg"))
+        let pairedMOV = try stampAssetID(
+            id,
+            ontoVideo: videoURL,
+            saveTo: cache.appendingPathComponent("\(id).mov"),
+            progress: progress
+        )
+        return Resources(imageURL: pairedJPG, videoURL: pairedMOV)
     }
 
-    private static func makeKeyStill(from videoURL: URL, to dest: URL) throws -> URL {
+    private static func makeKeyJPEG(from videoURL: URL, to dest: URL) throws -> URL {
         let asset = AVURLAsset(url: videoURL)
         let gen = AVAssetImageGenerator(asset: asset)
         gen.appliesPreferredTrackTransform = true
-        // 0 = 不缩放，尽量按源分辨率抽帧
-        gen.maximumSize = .zero
+        gen.maximumSize = CGSize(width: 1920, height: 1920)
         let duration = asset.duration
-        let t = CMTimeMultiplyByFloat64(duration, multiplier: 0.5)
-        let cg = try gen.copyCGImage(at: t, actualTime: nil)
+        let mid = CMTimeMultiplyByFloat64(duration, multiplier: 0.5)
+        let cg = try gen.copyCGImage(at: mid, actualTime: nil)
         let ui = UIImage(cgImage: cg)
-        // 临时静帧用最高 JPEG 质量；最终仍优先写成 HEIC
-        guard let data = ui.jpegData(compressionQuality: 1.0) else { throw MakerError.imageFailed }
+        guard let data = ui.jpegData(compressionQuality: 0.95) else { throw MakerError.imageFailed }
         try data.write(to: dest, options: .atomic)
         return dest
     }
 
-    private static func stampMetadata(
-        _ assetID: String,
-        ontoImage imageURL: URL,
-        saveTo dest: URL,
-        asHEIC: Bool
-    ) throws -> URL {
-        let meta = activeMeta
+    private static func stampAssetID(_ assetID: String, ontoImage imageURL: URL, saveTo dest: URL) throws -> URL {
         guard let src = CGImageSourceCreateWithURL(imageURL as CFURL, nil),
-              let cg = CGImageSourceCreateImageAtIndex(src, 0, nil)
-        else { throw MakerError.imageFailed }
-
-        let uti = (asHEIC ? UTType.heic.identifier : UTType.jpeg.identifier) as CFString
-        guard let destWriter = CGImageDestinationCreateWithURL(dest as CFURL, uti, 1, nil)
+              let cg = CGImageSourceCreateImageAtIndex(src, 0, nil),
+              let destWriter = CGImageDestinationCreateWithURL(dest as CFURL, UTType.jpeg.identifier as CFString, 1, nil)
         else { throw MakerError.imageFailed }
 
         var props = (CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any]) ?? [:]
         props[kCGImagePropertyMakerAppleDictionary] = ["17": assetID]
-
         var tiff = (props[kCGImagePropertyTIFFDictionary] as? [CFString: Any]) ?? [:]
         tiff[kCGImagePropertyTIFFMake] = "Apple"
-        tiff[kCGImagePropertyTIFFModel] = meta.deviceModel
-        tiff[kCGImagePropertyTIFFSoftware] = meta.software
+        tiff[kCGImagePropertyTIFFModel] = "iPhone 15 Pro"
         props[kCGImagePropertyTIFFDictionary] = tiff
 
-        let df = DateFormatter()
-        df.locale = Locale(identifier: "en_US_POSIX")
-        df.dateFormat = "yyyy:MM:dd HH:mm:ss"
-        let dateStr = df.string(from: meta.captureDate)
-
-        var exif = (props[kCGImagePropertyExifDictionary] as? [CFString: Any]) ?? [:]
-        exif[kCGImagePropertyExifDateTimeOriginal] = dateStr
-        exif[kCGImagePropertyExifDateTimeDigitized] = dateStr
-        exif[kCGImagePropertyExifLensModel] = meta.lensModel
-        exif[kCGImagePropertyExifFocalLength] = meta.focalLengthMM
-        exif[kCGImagePropertyExifFNumber] = meta.fNumber
-        exif[kCGImagePropertyExifISOSpeedRatings] = [meta.iso]
-        exif[kCGImagePropertyExifExposureTime] = meta.exposureTime
-        exif[kCGImagePropertyExifBodySerialNumber] = "LiveBatch"
-        props[kCGImagePropertyExifDictionary] = exif
-
-        var gps = (props[kCGImagePropertyGPSDictionary] as? [CFString: Any]) ?? [:]
-        gps[kCGImagePropertyGPSLatitude] = abs(meta.latitude)
-        gps[kCGImagePropertyGPSLatitudeRef] = meta.latitude >= 0 ? "N" : "S"
-        gps[kCGImagePropertyGPSLongitude] = abs(meta.longitude)
-        gps[kCGImagePropertyGPSLongitudeRef] = meta.longitude >= 0 ? "E" : "W"
-        props[kCGImagePropertyGPSDictionary] = gps
-
-        props[kCGImageDestinationLossyCompressionQuality] = 1.0
         CGImageDestinationAddImage(destWriter, cg, props as CFDictionary)
         guard CGImageDestinationFinalize(destWriter) else { throw MakerError.imageFailed }
         return dest
     }
 
-    /// 优先「无损 remux」（不重编码音视频码流），只重封装为 MOV 并写入 Live 配对元数据。
-    /// 个别编码不兼容 passthrough 时才回退重编码。
     private static func stampAssetID(
         _ assetID: String,
         ontoVideo videoURL: URL,
         saveTo dest: URL,
         progress: @escaping (Double) -> Void
     ) throws -> URL {
-        if let url = try? remuxVideo(
-            assetID,
-            from: videoURL,
-            to: dest,
-            passthrough: true,
-            progress: progress
-        ) {
-            return url
-        }
-        progress(0.05)
-        return try remuxVideo(
-            assetID,
-            from: videoURL,
-            to: dest,
-            passthrough: false,
-            progress: progress
-        )
-    }
-
-    private static func remuxVideo(
-        _ assetID: String,
-        from videoURL: URL,
-        to dest: URL,
-        passthrough: Bool,
-        progress: @escaping (Double) -> Void
-    ) throws -> URL {
-        let meta = activeMeta
         let asset = AVURLAsset(url: videoURL)
-        guard let videoTrack = asset.tracks(withMediaType: .video).first else { throw MakerError.noVideoTrack }
+        guard let videoTrack = asset.tracks(withMediaType: .video).first else {
+            throw MakerError.noVideoTrack
+        }
 
         try? FileManager.default.removeItem(at: dest)
         let writer = try AVAssetWriter(outputURL: dest, fileType: .mov)
 
         let reader = try AVAssetReader(asset: asset)
-        let videoOut: AVAssetReaderTrackOutput
-        let videoIn: AVAssetWriterInput
+        let videoOut = AVAssetReaderTrackOutput(
+            track: videoTrack,
+            outputSettings: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
+        )
+        videoOut.alwaysCopiesSampleData = false
+        reader.add(videoOut)
 
-        if passthrough {
-            // nil = 压缩样本直通，不解码/不重编码
-            videoOut = AVAssetReaderTrackOutput(track: videoTrack, outputSettings: nil)
-            videoIn = AVAssetWriterInput(mediaType: .video, outputSettings: nil)
-        } else {
-            videoOut = AVAssetReaderTrackOutput(
-                track: videoTrack,
-                outputSettings: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
-            )
-            let size = videoTrack.naturalSize.applying(videoTrack.preferredTransform)
-            let width = max(16, Int(abs(size.width).rounded()))
-            let height = max(16, Int(abs(size.height).rounded()))
-            // 回退：尽量用 HEVC 高码率，少伤画质
-            var settings: [String: Any] = [
-                AVVideoWidthKey: width,
-                AVVideoHeightKey: height,
-            ]
-            if writer.canApply(outputSettings: [
-                AVVideoCodecKey: AVVideoCodecType.hevc,
-                AVVideoWidthKey: width,
-                AVVideoHeightKey: height,
-            ], forMediaType: .video) {
-                settings[AVVideoCodecKey] = AVVideoCodecType.hevc
-                settings[AVVideoCompressionPropertiesKey] = [
-                    AVVideoAverageBitRateKey: max(8_000_000, width * height * 12),
-                ]
-            } else {
-                settings[AVVideoCodecKey] = AVVideoCodecType.h264
-                settings[AVVideoCompressionPropertiesKey] = [
-                    AVVideoAverageBitRateKey: max(8_000_000, width * height * 10),
-                    AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel,
-                ]
-            }
-            videoIn = AVAssetWriterInput(mediaType: .video, outputSettings: settings)
+        // 不要把 preferredTransform 再乘进宽高，否则竖屏相机会「转两次」花屏/侧躺。
+        // 用轨道原始尺寸（偶数对齐）+ 保留 transform，交给系统按矩阵显示。
+        var width = abs(videoTrack.naturalSize.width)
+        var height = abs(videoTrack.naturalSize.height)
+        if width < 2 || height < 2 {
+            throw MakerError.writeFailed("视频分辨率无效")
         }
+        width = max(2, (width / 2).rounded(.down) * 2)
+        height = max(2, (height / 2).rounded(.down) * 2)
+
+        let videoIn = AVAssetWriterInput(
+            mediaType: .video,
+            outputSettings: [
+                AVVideoCodecKey: AVVideoCodecType.h264,
+                AVVideoWidthKey: width,
+                AVVideoHeightKey: height,
+                AVVideoCompressionPropertiesKey: [
+                    AVVideoAverageBitRateKey: Int(width * height * 4),
+                    AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel,
+                ],
+            ]
+        )
         videoIn.transform = videoTrack.preferredTransform
         videoIn.expectsMediaDataInRealTime = false
-        guard reader.canAdd(videoOut) else { throw MakerError.writeFailed("无法读取视频轨") }
-        reader.add(videoOut)
-        guard writer.canAdd(videoIn) else { throw MakerError.writeFailed("无法写入视频轨") }
+        guard writer.canAdd(videoIn) else {
+            throw MakerError.writeFailed("无法添加视频轨")
+        }
         writer.add(videoIn)
 
+        // 音轨：尽量带上；失败则静音 LIVE（总比整段失败强）
         var audioIn: AVAssetWriterInput?
         var audioOut: AVAssetReaderTrackOutput?
         var audioReader: AVAssetReader?
         if let audioTrack = asset.tracks(withMediaType: .audio).first {
-            let ar = try AVAssetReader(asset: asset)
-            let ao = AVAssetReaderTrackOutput(track: audioTrack, outputSettings: nil)
-            guard ar.canAdd(ao) else { throw MakerError.writeFailed("无法读取音轨") }
-            ar.add(ao)
-            let ai = AVAssetWriterInput(mediaType: .audio, outputSettings: nil)
-            ai.expectsMediaDataInRealTime = false
-            if writer.canAdd(ai) {
-                writer.add(ai)
-                audioReader = ar
-                audioOut = ao
-                audioIn = ai
+            do {
+                // 固定立体声 AAC，兼容大多数相册视频；读失败则整段跳过音轨
+                let channels = 2
+                let sampleRate = 44100.0
+                let ar = try AVAssetReader(asset: asset)
+                let ao = AVAssetReaderTrackOutput(
+                    track: audioTrack,
+                    outputSettings: [
+                        AVFormatIDKey: kAudioFormatLinearPCM,
+                        AVLinearPCMIsBigEndianKey: false,
+                        AVLinearPCMIsFloatKey: false,
+                        AVLinearPCMBitDepthKey: 16,
+                    ]
+                )
+                ao.alwaysCopiesSampleData = false
+                if ar.canAdd(ao) {
+                    ar.add(ao)
+                    let ai = AVAssetWriterInput(
+                        mediaType: .audio,
+                        outputSettings: [
+                            AVFormatIDKey: kAudioFormatMPEG4AAC,
+                            AVNumberOfChannelsKey: channels,
+                            AVSampleRateKey: sampleRate,
+                            AVEncoderBitRateKey: 128_000,
+                        ]
+                    )
+                    ai.expectsMediaDataInRealTime = false
+                    if writer.canAdd(ai) {
+                        writer.add(ai)
+                        audioReader = ar
+                        audioOut = ao
+                        audioIn = ai
+                    }
+                }
+            } catch {
+                // 忽略音轨，继续只写画面
+                audioIn = nil
+                audioOut = nil
+                audioReader = nil
             }
         }
 
-        writer.metadata = movieMetadata(assetID: assetID, meta: meta)
+        let idItem = AVMutableMetadataItem()
+        idItem.key = "com.apple.quicktime.content.identifier" as NSString
+        idItem.keySpace = AVMetadataKeySpace(rawValue: "mdta")
+        idItem.value = assetID as NSString
+        idItem.dataType = "com.apple.metadata.datatype.UTF-8"
+        writer.metadata = [idItem]
 
         let stillAdaptor = stillImageAdaptor()
+        guard writer.canAdd(stillAdaptor.assetWriterInput) else {
+            throw MakerError.writeFailed("无法添加 Live 元数据轨")
+        }
         writer.add(stillAdaptor.assetWriterInput)
 
         guard writer.startWriting() else {
@@ -325,28 +258,33 @@ enum LivePhotoMaker {
         }
         writer.startSession(atSourceTime: .zero)
         guard reader.startReading() else {
-            throw MakerError.writeFailed(reader.error?.localizedDescription ?? "无法开始读取")
+            throw MakerError.writeFailed(reader.error?.localizedDescription ?? "无法读取视频")
         }
-        audioReader?.startReading()
+        _ = audioReader?.startReading()
 
-        let frameCount = max(1, Int(CMTimeGetSeconds(asset.duration) * Double(max(videoTrack.nominalFrameRate, 30))))
-        let stillRange = stillTimeRange(duration: asset.duration, frameCount: frameCount)
+        let duration = asset.duration
+        let fps = Double(videoTrack.nominalFrameRate)
+        let frameCount = max(1, Int(CMTimeGetSeconds(duration) * max(fps, 1)))
+        let stillRange = stillTimeRange(duration: duration, frameCount: frameCount)
         stillAdaptor.append(AVTimedMetadataGroup(items: [stillImageItem()], timeRange: stillRange))
 
         let videoQ = DispatchQueue(label: "livebatch.video")
         let audioQ = DispatchQueue(label: "livebatch.audio")
         let group = DispatchGroup()
         var frame = 0
-        var copyFailed = false
 
         group.enter()
         videoIn.requestMediaDataWhenReady(on: videoQ) {
             while videoIn.isReadyForMoreMediaData {
+                if reader.status == .failed {
+                    videoIn.markAsFinished()
+                    group.leave()
+                    break
+                }
                 if let buf = videoOut.copyNextSampleBuffer() {
                     frame += 1
                     progress(min(0.95, Double(frame) / Double(frameCount)))
                     if !videoIn.append(buf) {
-                        copyFailed = true
                         videoIn.markAsFinished()
                         group.leave()
                         break
@@ -359,13 +297,17 @@ enum LivePhotoMaker {
             }
         }
 
-        if let audioIn, let audioOut {
+        if let audioIn, let audioOut, let audioReader {
             group.enter()
             audioIn.requestMediaDataWhenReady(on: audioQ) {
                 while audioIn.isReadyForMoreMediaData {
+                    if audioReader.status == .failed {
+                        audioIn.markAsFinished()
+                        group.leave()
+                        break
+                    }
                     if let buf = audioOut.copyNextSampleBuffer() {
                         if !audioIn.append(buf) {
-                            copyFailed = true
                             audioIn.markAsFinished()
                             group.leave()
                             break
@@ -379,7 +321,11 @@ enum LivePhotoMaker {
             }
         }
 
-        group.wait()
+        let waitResult = group.wait(timeout: .now() + 600)
+        if waitResult == .timedOut {
+            throw MakerError.writeFailed("转码超时")
+        }
+
         let sem = DispatchSemaphore(value: 0)
         var writeError: Error?
         writer.finishWriting {
@@ -388,49 +334,10 @@ enum LivePhotoMaker {
             }
             sem.signal()
         }
-        sem.wait()
+        _ = sem.wait(timeout: .now() + 120)
         if let writeError { throw writeError }
-        if copyFailed { throw MakerError.writeFailed(passthrough ? "无损直通失败" : "写入样本失败") }
         progress(1)
         return dest
-    }
-
-    private static func movieMetadata(assetID: String, meta: MetaProfile) -> [AVMetadataItem] {
-        var metaItems: [AVMetadataItem] = []
-
-        let idItem = AVMutableMetadataItem()
-        idItem.key = "com.apple.quicktime.content.identifier" as NSString
-        idItem.keySpace = AVMetadataKeySpace(rawValue: "mdta")
-        idItem.value = assetID as NSString
-        idItem.dataType = "com.apple.metadata.datatype.UTF-8"
-        metaItems.append(idItem)
-
-        let makeItem = AVMutableMetadataItem()
-        makeItem.keySpace = .common
-        makeItem.key = AVMetadataKey.commonKeyMake as NSString
-        makeItem.value = "Apple" as NSString
-        metaItems.append(makeItem)
-
-        let modelItem = AVMutableMetadataItem()
-        modelItem.keySpace = .common
-        modelItem.key = AVMetadataKey.commonKeyModel as NSString
-        modelItem.value = meta.deviceModel as NSString
-        metaItems.append(modelItem)
-
-        let createdItem = AVMutableMetadataItem()
-        createdItem.keySpace = .common
-        createdItem.key = AVMetadataKey.commonKeyCreationDate as NSString
-        createdItem.value = meta.captureDate as NSDate
-        metaItems.append(createdItem)
-
-        let locItem = AVMutableMetadataItem()
-        locItem.keySpace = .common
-        locItem.key = AVMetadataKey.commonKeyLocation as NSString
-        let locStr = String(format: "%+08.4f%+09.4f/", meta.latitude, meta.longitude)
-        locItem.value = locStr as NSString
-        metaItems.append(locItem)
-
-        return metaItems
     }
 
     private static func stillImageAdaptor() -> AVAssetWriterInputMetadataAdaptor {
@@ -444,7 +351,7 @@ enum LivePhotoMaker {
         CMMetadataFormatDescriptionCreateWithMetadataSpecifications(
             allocator: kCFAllocatorDefault,
             metadataType: kCMMetadataFormatType_Boxed,
-            metadataSpecifications: [spec] as CFArray,
+            specifications: [spec] as CFArray,
             formatDescriptionOut: &desc
         )
         let input = AVAssetWriterInput(mediaType: .metadata, outputSettings: nil, sourceFormatHint: desc)
@@ -462,18 +369,24 @@ enum LivePhotoMaker {
 
     private static func stillTimeRange(duration: CMTime, frameCount: Int) -> CMTimeRange {
         let frames = max(frameCount, 1)
-        let frameDur = CMTime(value: duration.value / Int64(frames), timescale: duration.timescale)
+        let frameDur: CMTime
+        if duration.value > 0, duration.timescale > 0 {
+            frameDur = CMTime(value: max(1, duration.value / Int64(frames)), timescale: duration.timescale)
+        } else {
+            frameDur = CMTime(seconds: 0.04, preferredTimescale: 600)
+        }
         var t = duration
-        t.value = Int64(Double(duration.value) * 0.5)
+        if duration.value > 0 {
+            t.value = Int64(Double(duration.value) * 0.5)
+        }
         return CMTimeRange(start: t, duration: frameDur)
     }
 
     private static func save(resources: Resources, completion: @escaping (Result<Void, Error>) -> Void) {
         PHPhotoLibrary.shared().performChanges({
             let req = PHAssetCreationRequest.forAsset()
-            req.creationDate = resources.captureDate
-            req.location = resources.location
             let opt = PHAssetResourceCreationOptions()
+            opt.shouldMoveFile = false
             req.addResource(with: .photo, fileURL: resources.imageURL, options: opt)
             req.addResource(with: .pairedVideo, fileURL: resources.videoURL, options: opt)
         }, completionHandler: { ok, err in
