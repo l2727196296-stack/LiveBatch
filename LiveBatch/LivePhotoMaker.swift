@@ -351,7 +351,7 @@ enum LivePhotoMaker {
         CMMetadataFormatDescriptionCreateWithMetadataSpecifications(
             allocator: kCFAllocatorDefault,
             metadataType: kCMMetadataFormatType_Boxed,
-            specifications: [spec] as CFArray,
+            metadataSpecifications: [spec] as CFArray,
             formatDescriptionOut: &desc
         )
         let input = AVAssetWriterInput(mediaType: .metadata, outputSettings: nil, sourceFormatHint: desc)
